@@ -1,0 +1,754 @@
+---
+title: "Virus Network Analysis"
+format:
+  html:
+    embed-resources: true
+    number-depth: 2
+    self-contained-math: true
+    toc: true
+---
+
+## Loading required libraries
+
+```{r}
+#| message: false
+
+library(dplyr)
+library(tidyverse)
+library(igraph)
+library(randomcoloR)
+library(ggplot2)
+```
+
+# Part 1 : Pre-processing
+
+## Remove viruses with problems on protein predictions
+
+### Loading file
+
+```{r}
+# Read the genome data file with taxonomic information
+genome_file <- read.csv2('~/Bureau/Projets/M2_viruses_networks_modelization/results/genomes_PHROG2_withTaxo.tsv', sep = '\t', header = T)
+```
+
+### I.2 - Filtering to keep only viruses with good protein prediction
+
+```{r}
+# Remove viruses where there is less than one gene in 1000 bp (if genome length divided by number of proteins exceeds 10,000)
+# This ratio helps identify genomes with potential protein prediction issues
+genome_file_filtered <- genome_file[genome_file$length/genome_file$nbProt <= 10000,]
+```
+
+------------------------------------------------------------------------
+
+## I.3 - Count the number of infected domain and the number of viruses infecting each of them
+
+```{r}
+# Count the number of viruses infecting each domain
+# Group by domain and count the number of virus entries per domain
+domain_count <- genome_file_filtered %>%
+  group_by(domain) %>%
+  summarise(nb_of_viruses = n())
+
+# Display the domain counts
+domain_count
+```
+
+Most genomes in the dataset infects Bacteria. There are \~ 7100 genomes for which a host domain could not be resolved from the hostTaxonId (or the host is labeled unclassified in the tax dump).
+
+------------------------------------------------------------------------
+
+## I.4 - Count the number of genus infected and the number of viruses infecting each of them
+
+We will consider only DNA viruses with genome length \> 10 kb and we will print only genus that are infected by a minimum of 10 viruses.
+
+```{r}
+# Count viruses per genus with specific filtering criteria
+# Filter for: DNA viruses, genome length > 10kb, and genus with >= 10 viruses
+genus_count <- genome_file_filtered %>%
+  filter(length > 10000 & type=="DNA") %>%  # Keep only DNA viruses with genome > 10kb
+  group_by(genus) %>%                       # Group by genus
+  summarise(nb_of_viruses = n())            # Count viruses per genus
+
+# Display only genus infected by at least 10 viruses
+genus_count[genus_count$nb_of_viruses >= 10,]
+```
+
+------------------------------------------------------------------------
+
+## I.6 - Determine the 6 most infected genus and the number of viruses infecting them
+
+Identify the top 6 most infected genera and create scatter plots
+
+```{r}
+# First, get the top 6 genus by virus count (excluding unclassified)
+top_six_genus <- genome_file %>%
+  filter(genus != 'unclassified') %>%      # Exclude unclassified entries
+  group_by(genus) %>%                      # Group by genus
+  summarise(nb_of_viruses = n()) %>%       # Count viruses per genus
+  arrange(desc(nb_of_viruses))             # Sort in descending order
+
+# Extract the names of the top 6 genus
+top_six_genus <- top_six_genus$genus[1:6]
+
+# Create plots for each of the top 6 genus
+# Plot genome size vs GC content for each genus
+for (genus in top_six_genus){
+  genus = genus
+  # Filter data for the current genus
+  df_for_plots <- genome_file[genome_file$genus == genus,]
+  
+  # Create scatter plot showing relationship between GC content and genome size
+  plot(df_for_plots$GC, df_for_plots$length, 
+       xlab = 'GC percent', 
+       ylab = 'Genome size', 
+       main = paste('genome size depending on the GC percent for the genus:', genus))
+}
+```
+
+We can observe that when the GC percent is extreme (low or high), the genome size is small. The results are therefore rather consistent with what we would expect from the impact of chance on small genomes.
+
+# Part 2 : Graphs of virus
+
+## Creation of 'virus_fluidity.tsv' file
+
+--\> virus_fluidity.py
+
+## II.2 - Creation of graphs of virus using fluidity as weight
+
+#### Loading the fluidity file and filter to keep only rows with fluidity \> 70
+
+```{r}
+fluidity_df <- read.csv("~/Bureau/Projets/M2_viruses_networks_modelization/results/virus_fluidity.tsv", sep = "\t", header = FALSE, col.names = c("virusA", "virusB", "AB_fludity"))
+
+# Filter to keep only virus pairs with fluidity score > 70
+# Higher fluidity indicates stronger relationship between virus pairs
+fluidity70_df <-  fluidity_df[fluidity_df$AB_fludity > 70,]
+```
+
+### Creation of a nodes_df
+
+```{r}
+# Get unique list of all virus IDs from both columns (virusA and virusB)
+list_genomeID <- unique(c(fluidity_df$virusA, fluidity_df$virusB)) 
+
+# Create nodes dataframe by filtering genome_file to include only viruses present in fluidity data
+# This ensures we have metadata for all nodes that will appear in our graph
+nodes_df <- subset.data.frame(genome_file, genome_file$genomeId %in% list_genomeID)
+```
+
+### Creation of the graph
+
+```{r, fig.height=4, fig.width=6}
+# Create an undirected graph from the filtered fluidity data
+# vertices parameter adds node attributes from nodes_df
+virus_graph <- graph_from_data_frame(fluidity70_df, directed = FALSE, vertices = nodes_df)
+
+# Add edge weights using fluidity scores
+E(virus_graph)$weight <- fluidity70_df$AB_fludity
+
+# Plot the basic virus graph
+plot(virus_graph,
+     vertex.size = 8,           # Node size
+     vertex.label = NA,         # Hide node labels for clarity
+     edge.width = 2,          # Edge thickness
+     main = "Virus Graph")
+```
+
+-   Genomic fluidity being symetrical, no need to do a directed graph.
+-   A threshold of 70 on the fluidity is choosed to reduce the edge number.
+
+### Calculate some statistics on the graph
+
+```{r, fig.height=6, fig.width=10}
+# Count the number of vertices (nodes) in the graph
+vcount(virus_graph)
+
+# Count the number of edges (connections) in the graph
+ecount(virus_graph)
+
+# Calculate the global transitivity (clustering coefficient)
+# This measures how clustered the graph is (0 = no clustering, 1 = fully clustered)
+transitivity(virus_graph, type="global")
+
+# Calculate degree for each node (number of connections)
+degree <- degree(virus_graph)
+
+# Create histogram showing distribution of node degrees
+hist(degree(virus_graph),
+     breaks = 45,
+     main = "Distribution of the Number of Nodes by Degree", 
+     xlab = "degree of nodes", 
+     ylab = "number of nodes")
+```
+
+-   There are 91 vertices and 1255 edges
+-   The coefficient of clustering is closed to one (0.98) which indicates that there are lots of viruses grouped in cohesive modules and that they are only few differences between them.
+-   Seeing the value of the transitivity, we can assume that the peak of 40 degree represent at least one cluster and that there should be at least an other one of 25 viruses. We can also observe some singletons and really small clusters.
+
+### 4 - Plot the graph with a force-directed layout and nodes colored by degree
+
+```{r, fig.height=10, fig.width=10}
+# Use Kamada-Kawai layout algorithm for better node positioning
+# This is a force-directed layout that minimizes edge crossings
+layout_kk <- layout_with_kk(virus_graph)
+
+# Plot graph with nodes colored by their degree (number of connections)
+plot(virus_graph,
+     layout = layout_kk,        # Use the calculated layout
+     vertex.size = 8,
+     vertex.label = NA,
+     vertex.color = degree,     # Color nodes by degree
+     edge.width = 0.5,
+     main = "Virus Graph - color by degree")
+```
+
+### 5 - Plot the graph with virus names as node labels, force directed layout and nodes colored by degree
+
+```{r, fig.height=10, fig.width=10}
+# Truncate virus names to first 15 characters for readability
+V(virus_graph)$label <- substr(V(virus_graph)$name, 1, 15)
+
+# Plot the graph with virus names as labels
+plot(virus_graph,
+     layout = layout_kk,
+     vertex.size = 8,
+     vertex.label.color = "black",  # Set label color
+     vertex.label.cex = 0.7,        # Set label size (70% of default)
+     vertex.color = degree,         # Color nodes by degree
+     edge.width = 0.5,
+     main = "Virus Graph - color by degree")
+```
+
+### 6 - Plot the graph with virus names as node labels, force directed layout and nodes colored by betweenness centrality
+
+```{r, fig.height=10, fig.width=10}
+# Calculate betweenness centrality for each node
+# Betweenness measures how often a node lies on the shortest path between other nodes
+btwness <- betweenness(
+  virus_graph,
+  v = V(virus_graph),
+  directed = FALSE,
+  normalized = FALSE,
+  cutoff = -1
+)
+
+# Apply log transformation to normalize betweenness values (handle skewed distribution)
+btwness_log <- log1p(btwness)
+# Scale normalized values to range [0,1]
+btwness_norm <- (btwness_log - min(btwness_log))/(max(btwness_log)-min(btwness_log))
+
+# Create color palette based on normalized betweenness values
+col_btwness <- heat.colors(length(btwness_norm))
+
+# Plot the graph with nodes colored by betweenness centrality
+plot(virus_graph,
+     layout = layout_kk,
+     vertex.size = 8,
+     vertex.label.color = "black",
+     vertex.label.cex = 0.7,
+     vertex.color = col_btwness,            # Color by betweenness centrality
+     edge.width = 0.5,
+     main = "Virus Graph - color by betweenness")
+```
+
+-   Nodes with high betweenness are far from the others and a low betweenness means a node uses most of the time, the shortest path to other nodes.
+
+### 7 - Plot the graph with virus names as node labels, force directed layout and nodes colored by family
+
+```{r, fig.height=10, fig.width=10}
+# Create color palette for virus families
+# Generate rainbow colors for each unique family
+palette <- distinctColorPalette(length(unique(V(virus_graph)$family)))
+# Create named vector mapping family names to colors
+col_fam <- setNames(palette, unique(V(virus_graph)$family))
+
+# Plot the graph with nodes colored by virus family
+plot(virus_graph,
+     layout = layout_kk,
+     vertex.size = 8,
+     vertex.label.color = "black",
+     vertex.label.cex = 0.7,
+     vertex.color = col_fam[V(virus_graph)$family],        # Color by virus family
+     edge.width = 0.5,
+     main = "Virus Graph - color by hostfamily")
+
+# Add legend showing family-color mapping
+legend("topleft",                   
+       legend = names(col_fam),    # Family names
+       fill = col_fam,             # Corresponding colors
+       border = "black",
+       cex = 0.8,
+       bty = "n")                  # No box around legend
+```
+
+### 8 - Trying different plotting parameters
+
+#### With node size proportional to genome size
+
+```{r, fig.height=10, fig.width=10}
+
+length_in_graph <- V(virus_graph)$length
+
+# Normalize genome lengths to range [0,1]
+length_in_graph_norm <- (length_in_graph - min(length_in_graph))/(max(length_in_graph)-min(length_in_graph))
+
+# Set node size based on normalized genome length (range 1-11)
+V(virus_graph)$size <- 1 + length_in_graph_norm * 10
+
+# Plot with variable node sizes
+plot(virus_graph,
+     layout = layout_kk,
+     vertex.size = V(virus_graph)$size,  # Variable size based on genome length
+     vertex.label.color = "black",
+     vertex.label.cex = 0.7,
+     vertex.color = col_fam[V(virus_graph)$family],
+     edge.width = 0.5,
+     main = "Virus Graph - colored by hostfamily")
+
+# Add legend
+legend("topleft",                   
+       legend = names(col_fam),
+       fill = col_fam,
+       border = "black",
+       cex = 0.8,
+       bty = "n")
+```
+
+#### With edge width proportional to fluidity weights
+
+```{r, fig.height=6, fig.width=10}
+weigths <- E(virus_graph)$weight
+# Normalize weights to range [0,1]
+weigths_norm <- (weigths - min(weigths))/(max(weigths)-min(weigths))
+# Set edge width based on normalized weights (range 1-3)
+E(virus_graph)$width <- 1 + weigths_norm * 2
+
+# Plot with variable edge widths
+plot(virus_graph,
+     layout = layout_kk,
+     vertex.size = 8,
+     vertex.label = NA,
+     vertex.color = col_fam[V(virus_graph)$family],
+     edge.width = E(virus_graph)$width,  # Variable width based on fluidity
+     main = "Virus Graph - colored by hostfamily")
+
+# Add legend
+legend("topleft",                   
+       legend = names(col_fam),
+       fill = col_fam,
+       border = "black",
+       cex = 0.8,
+       bty = "n")
+```
+
+#### With nodes colored by simplified taxonomy
+
+```{r, fig.height=10, fig.width=10}
+# All virus taxonomies (except 4) are identical until the 4th value
+all_virus_spl_taxo <-  str_remove(str_split_i(V(virus_graph)$taxoStr, pattern = "; ", i = 6), pattern = "\\.$")
+
+# Get counts to retain only most frequent
+virus_spl_taxo_counts <-  table(all_virus_spl_taxo)
+virus_spl_taxo_retained <-  names(virus_spl_taxo_counts[virus_spl_taxo_counts> 2])
+
+# Merge all others in an "Unclassified" category
+virus_spl_taxo = factor(ifelse(all_virus_spl_taxo %in% virus_spl_taxo_retained, all_virus_spl_taxo, "Unclassified"))
+
+# Assign colors to each category
+palette_spl_taxo <- distinctColorPalette(length(unique(virus_spl_taxo)))
+virus_spl_taxo_colors = palette_spl_taxo[virus_spl_taxo]
+col_virus_spl_taxo <- setNames(palette_spl_taxo, unique(virus_spl_taxo))
+
+plot(virus_graph,
+     layout = layout_kk, 
+     vertex.label = NA, 
+     vertex.color = virus_spl_taxo_colors,
+     vertex.size = 7,
+     edge.width = 0.5,
+     main = "Virus Graph - colored by simplified taxonomy"
+     )
+
+# Add legend
+legend("topleft",                   
+       legend = names(col_virus_spl_taxo),
+       fill = col_virus_spl_taxo,
+       border = "black",
+       cex = 0.8,
+       bty = "n")
+```
+
+#### Merging the three parameters
+
+```{r, fig.height=10, fig.width=10}
+plot(virus_graph,
+     layout = layout_kk, 
+     vertex.label = NA, 
+     vertex.color = virus_spl_taxo_colors,
+     vertex.size = V(virus_graph)$size,
+     edge.width = E(virus_graph)$width,
+     main = "Virus Graph - colored by simplified taxonomy"
+     )
+
+# Add legend
+legend("topleft",                   
+       legend = names(col_virus_spl_taxo),
+       fill = col_virus_spl_taxo,
+       border = "black",
+       cex = 0.8,
+       bty = "n")
+```
+
+### 9 - Determine the number of connected components in the graph
+
+```{r}
+# Calculate connected components in the graph
+# A connected component is a maximal set of vertices such that 
+# there is a path between every pair of vertices
+nb_comp_wtho_threshold <- components(virus_graph)
+# Get the number of connected components
+nb_comp_wtho_threshold$no
+```
+
+There are 16 connected components including 10 singletons or verry small clusters.
+
+### 10 - Determine a fluidity threshold
+
+```{r, fig.height=6, fig.width=10}
+# Examine the distribution of fluidity scores to choose appropriate threshold
+hist(fluidity_df$AB_fludity, 
+     breaks = 45,
+     main = "Distribution of frequences by fluidity", 
+     xlab = "fluidity", 
+     ylab = "frequency")
+
+# Apply stricter threshold: keep only virus pairs with fluidity > 85
+fluidity85_df <-  fluidity_df[fluidity_df$AB_fludity > 85,]
+
+# Rename "name" column to avoid igraph taking it as node names instead of "genomeId"
+names(nodes_df)[names(nodes_df)=="name"] <- "full_name"
+
+# Create new graph with higher threshold
+virus_graph2 <- graph_from_data_frame(fluidity85_df, directed = FALSE, vertices = nodes_df)
+
+# Check how many connected components remain with stricter threshold
+nb_comp_wth_threshold <- components(virus_graph2)
+nb_comp_wth_threshold$no
+
+# Calculate new layout for the filtered graph
+layout_kk2 <- layout_with_kk(virus_graph2)
+
+# Plot the graph with stricter threshold
+plot(virus_graph2,
+     layout = layout_kk2,
+     vertex.size = 6,
+     vertex.label = NA,
+     edge.width = 0.5)
+```
+
+-   We cannot observe any peak with a high fluidity value but there is a sligth augmentation of it after 80. To facilitate the visualization of the graph a new threshold of 85 is applied.
+
+### 11 - Determine communities of the graph
+
+#### 'cluster_louvain()' method
+
+```{r}
+# Add edge weights to the graph for community detection
+E(virus_graph2)$weight <- fluidity85_df$AB_fludity
+
+# Apply Louvain community detection algorithm
+# This method optimizes modularity to find communities
+communities_louvain <- cluster_louvain(virus_graph2)
+```
+
+#### 'edge betweenness (Newman-Girvan)' method
+
+```{r}
+# Apply Newman-Girvan community detection algorithm
+# This method iteratively removes edges with highest betweenness
+communities_newmanGirvan <-  cluster_edge_betweenness(virus_graph2)
+```
+
+### 12 - Compare structures of the two communities
+
+```{r}
+# Compare the number of communities found by each method
+nb_community_louvain <- length(communities_louvain)
+nb_community_louvain
+
+nb_community_newmanGirvan <- length(communities_newmanGirvan)
+nb_community_newmanGirvan
+
+# Compare the sizes of communities found by each method
+sizes(communities_louvain)
+sizes(communities_newmanGirvan)
+```
+
+-   We can note a relatively high number of communities for both methods (27/28) but there are only 9/8 communities that are not singletons.
+-   Sizes and number of community is similar between the two methods.
+
+```{r}
+# Calculate Normalized Mutual Information (NMI) to compare community structures
+# NMI ranges from 0 (completely different) to 1 (identical communities)
+compare(communities_newmanGirvan, communities_louvain, method = "nmi")
+```
+
+-   NMI = 0.98, the two methods create very similar communities.
+
+```{r, fig.height=6, fig.width=10}
+# Visualize communities found by Louvain method
+
+# Generate distinct colors for each community
+palette <- distinctColorPalette(length(communities_louvain))
+# Assign colors based on community membership
+col_com <- palette[membership(communities_louvain)]
+
+# Plot the graph with nodes colored by community
+plot(virus_graph2,
+     layout = layout_kk2,
+     vertex.size = 8,
+     vertex.label = NA,
+     vertex.color = col_com,        # Color by community membership
+     edge.width = 0.5,
+     main = "Virus Graph - colored by community")
+
+# Prepare legend for communities
+community_ids <- sort(unique(membership(communities_louvain)))
+legend_colors <- palette[community_ids]
+
+# Add legend showing community colors
+legend("topleft",                   
+       legend = community_ids,      # Community IDs
+       fill = legend_colors,        # Corresponding colors                
+       border = "black",
+       cex = 0.8,
+       bty = "n",
+       ncol = 3)
+
+# Plot the graph with communities highligthed
+plot(communities_louvain,
+     virus_graph2,
+     layout = layout_kk2,
+     vertex.size = 8,
+     vertex.label = NA,
+     edge.width = 0.5,
+     main = "Virus Graph - colored by community")
+```
+
+-   The two methods converge on very similar modules indicating a robust structure in the dataset.
+
+# Part 3 : Graphs of viruses and orthologous groups (OG)
+
+## III.1 - Creation of 'virus_cluster_matrix.tsv' file
+
+--\> virus_cluster_matrix.py
+
+## III.2 - Creation of the graph
+
+### Load links file
+
+```{r}
+# Read the virus-cluster matrix file containing relationships between viruses and orthologous groups
+# Rows represent viruses, columns represent orthologous groups (OGs)
+# Values indicate presence/absence or abundance of virus in each OGs
+links_df <- read.csv("~/Bureau/Projets/M2_viruses_networks_modelization/results/virus_cluster_matrix.tsv", sep = '\t', header=T, row.names = 1)
+```
+
+### Create and plot the graph
+
+```{r, fig.height=6, fig.width=6}
+# Get subset of the genome_file dataframe with only viruses present in the matrix
+list_genomeID <- row.names(links_df)
+nodes_df2 <- subset.data.frame(genome_file, genome_file$genomeId %in% list_genomeID)
+
+# Rename the genomeId column to nodeID for consistency with graph node naming
+names(nodes_df2)[names(nodes_df2)=="genomeId"] <- "nodeID"
+
+# Convert the dataframe to a matrix for bipartite graph creation
+links <- as.matrix(links_df)
+
+# Create a bipartite graph from the adjacency matrix
+# This creates a graph with two types of nodes: viruses and orthologous groups
+virus_og_graph <- graph_from_biadjacency_matrix(links)
+
+# Plot the basic virus-OG bipartite graph
+plot(virus_og_graph,
+     layout=layout_with_kk,     # Kamada-Kawai layout algorithm
+     vertex.size = 8,           # Node size
+     vertex.label = NA,         # Hide node labels for clarity
+     edge.width = 0.5,          # Edge thickness
+     main = "Virus - OGs Graph")
+```
+
+### 1 - Some statistics
+
+```{r}
+# Calculate statistics for the bipartite graph
+
+# Count the number of nodes for each type (FALSE = virus, TRUE = orthologous group)
+table(V(virus_og_graph)$type)
+
+# Extract virus vertices (type == FALSE in bipartite graphs)
+virus <- V(virus_og_graph)[V(virus_og_graph)$type == FALSE]
+# Calculate degree (number of connections) for virus nodes
+virus_deg <- degree(virus_og_graph, v=virus)
+
+# Calculate degree distribution for viruses
+virus_deg_dist <- degree_distribution(virus_og_graph, v=virus)
+
+# Plot degree distribution for viruses
+virus_deg_df <- data.frame(degree = 0:max(virus_deg), freq = virus_deg_dist)
+ggplot(virus_deg_df, aes(x = degree, y = freq)) +
+  geom_point(color = "lightblue") +
+  geom_line(color = "lightblue") +
+  theme_minimal(base_size = 14) +
+  labs(
+    x = "Degree",
+    y = "Frequency",
+    title = "Degree distribution - Virus nodes"
+  )
+
+# Extract orthologous group vertices (type == TRUE in bipartite graphs)
+og <- V(virus_og_graph)[V(virus_og_graph)$type == TRUE]
+# Calculate degree for orthologous group nodes
+og_deg <- degree(virus_og_graph, v=og)
+
+# Calculate degree distribution for orthologous groups
+og_deg_dist <- degree_distribution(virus_og_graph, v=og)
+
+# Plot degree distribution for orthologous groups
+og_deg_df <- data.frame(degree = 0:max(og_deg), freq = og_deg_dist)
+ggplot(og_deg_df, aes(x = degree, y = freq)) +
+  geom_point(color = "purple") +
+  geom_line(color = "purple") +
+  theme_minimal(base_size = 14) +
+  labs(
+    x = "Degree",
+    y = "Frequency",
+    title = "Degree distribution - OGs nodes"
+  )
+
+# Calculate mean degree and standard deviation for orthologous groups
+og_mean_deg <- mean(og_deg)
+og_sd_deg <- sd(og_deg)
+
+# Select only orthologous groups with high degree (> mean + sd + 10)
+# These represent highly conserved or widespread orthologous groups
+og_wth_degsup <- names(og_deg[og_deg > (og_mean_deg+og_sd_deg+10)])
+length(og_wth_degsup)
+```
+
+-   Most viruses have quite a few connections, which makes sense since each virus can bind to as many OGs as it has proteins.
+
+-   Some OGs are linked to many virus but most OGs are linked to few virus which is consistent with them being specific for one protein type.
+
+### 2/3 - Plotting with only OGs with high degree and OGs as squares and viruses as circles + size of circles linked to the nb of gene
+
+```{r, fig.height=6, fig.width=6}
+# Find all viruses that are connected to high-degree orthologous groups
+virus_linked_to_ogs <- neighbors(virus_og_graph, og_wth_degsup) %>%
+  unique()
+
+# Create list of nodes to keep in the subgraph (high-degree OGs + their connected viruses)
+nodes_to_keep <- c(og_wth_degsup, names(virus_linked_to_ogs))
+
+# Create a subgraph containing only the selected nodes
+virus_og_subgraph <- induced_subgraph(virus_og_graph, vids = nodes_to_keep)
+
+# Set different shapes for different node types
+# Circles for viruses (type == FALSE), squares for orthologous groups (type == TRUE)
+V(virus_og_subgraph)$shape <- c("circle", "square")[V(virus_og_subgraph)$type+1]
+
+# Create a new dataframe with orthologous group IDs for node attributes
+df_og_to_keep <- tibble(nodeID = og_wth_degsup)
+
+# Add orthologous group information to the nodes dataframe
+nodes_df2 <- bind_rows(nodes_df2, df_og_to_keep)
+
+# Set node sizes based on node type
+# For viruses: size proportional to number of proteins (nbProt)
+# For OGs: fixed size of 5
+V(virus_og_subgraph)$size <- ifelse(
+  V(virus_og_subgraph)$type,
+  5,  # Fixed size for orthologous groups
+  scales::rescale(
+    nodes_df2$nbProt[match(V(virus_og_subgraph)$name, nodes_df2$nodeID)],
+    to = c(1, 10), na.rm = TRUE  # Scale virus size based on protein count (1-10 range)
+  )
+)
+
+# Set distinct colors for different node types
+# Tomato red for orthologous groups, sky blue for viruses
+V(virus_og_subgraph)$color <- ifelse(V(virus_og_subgraph)$type, "tomato", "skyblue")
+
+# Create the final visualization of the subgraph
+plot(
+  virus_og_subgraph,
+  layout=layout_as_bipartite,    # Use bipartite layout to separate node types   
+  vertex.label = NA,             # Hide vertex labels
+  vertex.frame.color = "grey30", # Grey border for vertices
+  edge.width = 0.2,              # Thin edges for clarity
+  main = "Subgraph: High-degree OGs and their associated viruses"
+)
+```
+
+-   I didn't managed to find a good layout for this graph
+
+## III.3 - Creation of a graph with communities and OGs
+
+```{r, fig.height=6, fig.width=8}
+# Extract community membership IDs from Louvain clustering results
+louv_community_ids <- membership(communities_louvain)
+
+# Filter the links dataframe to only include rows that correspond to nodes 
+# that were assigned to communities (matching row names with community member names)
+sub_links_df <- links_df[row.names(links_df) %in% names(louv_community_ids)]
+
+# Convert the filtered dataframe to a matrix format for graph operations
+sub_links <- as.matrix(sub_links_df)
+
+# Aggregate the links matrix by community membership, summing connections 
+# within each community to create a community-level adjacency matrix
+community_og_matrix <- rowsum(sub_links, group = louv_community_ids)
+
+# Create a bipartite graph from the community-orthologous group matrix
+# This represents connections between communities and orthologous groups
+community_og_graph <- graph_from_biadjacency_matrix(community_og_matrix)
+
+# Assign node shapes based on node type in the bipartite graph
+# Circles for one node type (viruses/communities), squares for the other (orthologous groups)
+V(community_og_graph)$shape <- c("circle", "square")[V(community_og_graph)$type+1]
+
+# Set node colors based on type
+# Sky blue for orthologous groups (type = TRUE), yellow for communities (type = FALSE)
+V(community_og_graph)$color <- ifelse(V(community_og_graph)$type, "skyblue", "yellow")
+
+# Set node sizes based on type
+# Smaller nodes (size 4) for orthologous groups, larger nodes (size 8) for communities
+V(community_og_graph)$size <- ifelse(V(community_og_graph)$type, 4, 8) 
+
+# Create the final visualization of the community-orthologous group bipartite graph
+plot(
+  community_og_graph,
+  layout=layout_with_fr,         # Fruchterman-Reingold layout algorithm
+  vertex.label = NA,             # Hide vertex labels for cleaner visualization
+  vertex.frame.color = "grey30", # Add grey borders around vertices
+  edge.width = 0.2,              # Use thin edges for better clarity
+  main = "Graph: Communities and their associated OGs"  # Add descriptive title
+)
+
+# Add a legend to explain the color coding of different node types
+legend(
+  "topright",                    # Position legend in top-right corner
+  legend = c("Orthologous Group", "Community"),  # Legend labels
+  col = c("skyblue", "yellow"),  # Colors matching the nodes
+  pch = 19,                      # Solid circle symbols
+  bty = "n"                      # Remove legend box border
+)
+```
+
+-   I didn't managed to find a good layout for this graph
+
+-   We can't really distinguish the different communities due to their number (removing singletons could be great) and where goes each OGs.
+
+-   We still can see that the OGs are rarely shared between communities\
